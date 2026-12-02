@@ -14,7 +14,7 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .db import Database, Outcome, RequestKey, account, credit, replay
 from .fx_graph import FXCache, FXGraph
-from .models import MAX_MINOR, Account, CreateAccount, CreateTransfer, Deposit, Login, Session, Transfer
+from .models import MAX_MINOR, Account, CreateAccount, CreateTransfer, Deposit, Login, OwnedAccount, Session, Transfer
 
 IdempotencyKey = Annotated[str | None, Header(min_length=1, max_length=255)]
 MISSING_ACCOUNT = "Account not found"
@@ -31,19 +31,36 @@ def response(outcome: Outcome) -> Response:
     return Response(outcome.body, status_code=outcome.status, media_type="application/json")
 
 
+def require_account(connection: sqlite3.Connection, account_id: UUID) -> OwnedAccount:
+    found = account(connection, account_id)
+    if found is None:
+        raise HTTPException(404, MISSING_ACCOUNT)
+    return found
+
+
+def require_owned_account(
+    connection: sqlite3.Connection, account_id: UUID, owner_id: UUID
+) -> OwnedAccount:
+    found = require_account(connection, account_id)
+    if found.owner_id != owner_id:
+        raise HTTPException(403, FORBIDDEN)
+    return found
+
+
+def transfer_accounts(
+    connection: sqlite3.Connection, request: CreateTransfer, owner_id: UUID
+) -> tuple[OwnedAccount, OwnedAccount]:
+    source = require_owned_account(connection, request.source_account_id, owner_id)
+    target = require_account(connection, request.target_account_id)
+    if target.owner_id is None:
+        raise HTTPException(403, UNASSIGNED_TARGET)
+    return source, target
+
+
 def execute_transfer(
     connection: sqlite3.Connection, request: CreateTransfer, graph: FXGraph, owner_id: UUID
 ) -> Outcome:
-    source = account(connection, request.source_account_id)
-    target = account(connection, request.target_account_id)
-    if source is None:
-        return error(404, MISSING_ACCOUNT)
-    if source.owner_id != owner_id:
-        return error(403, FORBIDDEN)
-    if target is None:
-        return error(404, MISSING_ACCOUNT)
-    if target.owner_id is None:
-        return error(403, UNASSIGNED_TARGET)
+    source, target = transfer_accounts(connection, request, owner_id)
     if source.balance_minor < request.amount_minor:
         return error(400, "Insufficient funds")
 
@@ -155,12 +172,7 @@ def create_app(db_path: Path, fx: FXCache | None = None, *, busy_timeout: float 
     @api.get("/accounts/{account_id}")
     def get_account(account_id: UUID, owner_id: AuthenticatedUser) -> Account:
         with database.connect() as connection:
-            found = account(connection, account_id)
-        if found is None:
-            raise HTTPException(404, MISSING_ACCOUNT)
-        if found.owner_id != owner_id:
-            raise HTTPException(403, FORBIDDEN)
-        return found
+            return require_owned_account(connection, account_id, owner_id)
 
     @api.post("/accounts/{account_id}/deposit", response_model=Account)
     def deposit(
@@ -174,11 +186,7 @@ def create_app(db_path: Path, fx: FXCache | None = None, *, busy_timeout: float 
             key = RequestKey(owner_id, "deposit", idempotency_key, f"{account_id}:{request.amount_minor}")
 
         def apply(connection: sqlite3.Connection) -> Outcome:
-            found = account(connection, account_id)
-            if found is None:
-                return error(404, MISSING_ACCOUNT)
-            if found.owner_id != owner_id:
-                return error(403, FORBIDDEN)
+            found = require_owned_account(connection, account_id, owner_id)
             if not credit(connection, account_id, request.amount_minor):
                 return error(400, "Account balance would overflow")
             connection.execute(
@@ -203,16 +211,7 @@ def create_app(db_path: Path, fx: FXCache | None = None, *, busy_timeout: float 
             existing = replay(connection, key)
             if existing is not None:
                 return response(existing)
-            source = account(connection, request.source_account_id)
-            if source is None:
-                return response(error(404, MISSING_ACCOUNT))
-            if source.owner_id != owner_id:
-                return response(error(403, FORBIDDEN))
-            target = account(connection, request.target_account_id)
-        if target is None:
-            return response(error(404, MISSING_ACCOUNT))
-        if target.owner_id is None:
-            return response(error(403, UNASSIGNED_TARGET))
+            source, target = transfer_accounts(connection, request, owner_id)
         graph = same_currency_graph if source.currency == target.currency else cache.snapshot()
         return response(database.mutate(
             key, lambda connection: execute_transfer(connection, request, graph, owner_id)
