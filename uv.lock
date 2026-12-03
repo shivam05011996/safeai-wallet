@@ -134,7 +134,7 @@ wheels = [
 ]
 
 [[package]]
-name = "multi-currency-wallet"
+name = "paise-wallet"
 version = "0.1.0"
 source = { virtual = "." }
 dependencies = [
